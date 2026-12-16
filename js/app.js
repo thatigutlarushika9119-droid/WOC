@@ -7,7 +7,7 @@ import { runStartupFlow, recordMatchResult, getSavedProfile, getPlayerStats } fr
 import { getSavedFighter } from './fighters.js';
 
 const WOC = {
-  version: '0.7.0',
+  version: '0.8.0',
   profile: null,
   grassland: null,
   game: null,

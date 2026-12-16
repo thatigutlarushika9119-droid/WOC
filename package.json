@@ -1,0 +1,9 @@
+{
+  "name": "woc",
+  "private": true,
+  "type": "module",
+  "description": "WOC (War of Colors) web & PWA game; online backend on Cloudflare (server/).",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}
