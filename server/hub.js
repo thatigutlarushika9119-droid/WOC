@@ -1,20 +1,27 @@
-// WOC online hub: presence, matchmaking (quick + challenge), host<->guest relay, chat.
-// Transport-independent: the Cloudflare Durable Object (server/worker.js) and the Node tests
-// drive it through attach / message / detach / tick. It keeps the same meaning as the old
-// serve.ps1 HTTP API, but pushes everything over one WebSocket per tab.
+// WOC online hub: presence, matchmaking (quick search + challenge invites), host<->guest relay,
+// chat. Transport-independent: the Cloudflare Durable Object (server/worker.js) and the Node tests
+// drive it through attach / message / detach / tick.
 //
-// Client -> server                         Server -> client
-//   {t:"hello", playerId, username,          {t:"welcome", playerId, room|null}
-//    fighter, level, status}                 {t:"online", players:[{playerId,username,level,status,fighter}]}
-//   {t:"identity", username, fighter, level} {t:"chat", messages:[...]}           (full list, newest last)
-//   {t:"status", status}                     {t:"find", matched:false, anyOtherOnline}
-//   {t:"find", targetPlayerId?}              {t:"matched", roomId, role, opponentName, opponentFighter}
-//   {t:"leave"}                              {t:"state", state}                   (to the guest)
-//   {t:"state", state}       (host only)     {t:"actions", actions:[...]}         (to the host)
-//   {t:"actions", actions}   (guest only)    {t:"opponent", online:bool}
-//   {t:"chat", text}                         {t:"opponent_left"}                  (gone past the grace)
-//   {t:"ping", c}                            {t:"pong", c}
-//                                            {t:"error", reason}
+// Player status (shown to others): "lobby" (free) | "waiting" (searching for a quick match) |
+// "in_game" (PvP battle) | "in_ai" (playing the AI). Only free or searching players can be
+// matched or challenged; a battle is never interrupted.
+//
+// Client -> server                          Server -> client
+//   {t:"hello", playerId, username,           {t:"welcome", playerId, room|null}
+//    fighter, level, status}                  {t:"online", players:[{playerId,username,level,status,fighter}]}
+//   {t:"identity", username, fighter, level}  {t:"chat", messages:[...]}            (last 50, newest last)
+//   {t:"status", status:"lobby"|"in_ai"}      {t:"searching", others}                (quick search started)
+//   {t:"find"}               quick search     {t:"matched", roomId, role, opponentName, opponentFighter}
+//   {t:"cancel"}             stop search /    {t:"cancelled"}
+//                            withdraw invite  {t:"invite_sent", to, name}
+//   {t:"challenge", targetPlayerId}           {t:"challenge_failed", reason, name}   busy|offline|declined|
+//   {t:"respond", fromId, accept}                                                     no_answer|self|unknown
+//   {t:"leave"}              end PvP room     {t:"invite", from:{playerId,username,level,fighter}}
+//   {t:"state", state}       (host only)      {t:"invite_cancelled", fromId, reason}
+//   {t:"actions", actions}   (guest only)     {t:"invite_gone", fromId}              (accepted too late)
+//   {t:"chat", text}                          {t:"state", state} / {t:"actions", actions}
+//   {t:"ping", c}                             {t:"opponent", online} / {t:"opponent_left"}
+//                                             {t:"pong", c} / {t:"error", reason}
 
 export const LIMITS = {
   maxMessageBytes: 256 * 1024, // a full host state is ~10-60 KB
@@ -26,9 +33,10 @@ export const LIMITS = {
   graceMs: 12000, // same as the old opponentOnline window: offline longer = opponent left
   roomIdleMs: 60000,
   maxActionsPerMsg: 50,
+  inviteMs: 20000, // an unanswered challenge expires
 };
 
-const STATUSES = new Set(["lobby", "waiting", "in_game"]);
+const SETTABLE = new Set(["lobby", "in_ai"]);
 
 function cleanName(v) {
   const s = String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, LIMITS.nameMaxLen);
@@ -55,16 +63,18 @@ function hhmm(ms) {
 }
 
 export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
-  /** playerId -> { playerId, username, fighter, level, status, roomId, conn|null, offlineSince } */
+  /** playerId -> { playerId, username, fighter, level, status, roomId, conn|null, offlineSince, searchSince } */
   const players = new Map();
-  /** conn -> playerId */
+  /** conn -> playerId|null */
   const connPlayer = new Map();
   /** roomId -> { roomId, hostId, guestId, lastState, lastActivity } */
   const rooms = new Map();
+  /** challengerId -> { targetId, at } (one outgoing challenge per player) */
+  const invites = new Map();
   const chat = [];
   let nextChatId = 1;
   let nextRoom = 1;
-  const chatTimes = new Map(); // playerId -> [ms]
+  const chatTimes = new Map();
 
   function send(conn, msg) {
     if (!conn) return;
@@ -74,6 +84,7 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
       log("send_failed", String(err?.message ?? err));
     }
   }
+  const tell = (p, msg) => p?.conn && send(p.conn, msg);
 
   function publicPlayer(p) {
     return { playerId: p.playerId, username: p.username, level: p.level, status: p.status, fighter: p.fighter };
@@ -88,89 +99,159 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
   function broadcastOnline() {
     const all = onlineList();
     for (const p of players.values()) {
-      if (!p.conn) continue;
-      send(p.conn, { t: "online", players: all.filter((o) => o.playerId !== p.playerId) });
+      if (p.conn) send(p.conn, { t: "online", players: all.filter((o) => o.playerId !== p.playerId) });
     }
   }
+
+  /** Can be matched or challenged right now. */
+  const isFree = (p) => Boolean(p && p.conn && !p.roomId && (p.status === "lobby" || p.status === "waiting"));
 
   function roomView(room, playerId) {
     const isHost = room.hostId === playerId;
     const opp = players.get(isHost ? room.guestId : room.hostId);
-    return {
-      roomId: room.roomId,
-      role: isHost ? "host" : "guest",
-      opponentName: opp?.username ?? "Player",
-      opponentFighter: opp?.fighter ?? null,
-    };
+    return { roomId: room.roomId, role: isHost ? "host" : "guest", opponentName: opp?.username ?? "Player", opponentFighter: opp?.fighter ?? null };
   }
 
-  function opponentOf(room, playerId) {
-    return players.get(room.hostId === playerId ? room.guestId : room.hostId) || null;
+  const opponentOf = (room, id) => players.get(room.hostId === id ? room.guestId : room.hostId) || null;
+
+  // ---- invites ------------------------------------------------------------------------------
+
+  /** Withdraw p's outgoing challenge (the target's prompt closes). */
+  function dropOutgoing(p, reason) {
+    const inv = invites.get(p.playerId);
+    if (!inv) return;
+    invites.delete(p.playerId);
+    tell(players.get(inv.targetId), { t: "invite_cancelled", fromId: p.playerId, reason });
   }
 
-  function closeRoom(room, { notify = true } = {}) {
+  /** Refuse every challenge waiting on p (their senders are told why). */
+  function dropIncoming(p, reason) {
+    for (const [fromId, inv] of [...invites]) {
+      if (inv.targetId !== p.playerId) continue;
+      invites.delete(fromId);
+      const from = players.get(fromId);
+      tell(from, { t: "challenge_failed", reason, name: p.username });
+    }
+  }
+
+  /** p is no longer available for matchmaking (battle, AI, offline): settle all their invites. */
+  function settleInvites(p, reason) {
+    dropOutgoing(p, reason);
+    dropIncoming(p, reason);
+  }
+
+  // ---- rooms --------------------------------------------------------------------------------
+
+  function makeRoom(host, guest) {
+    settleInvites(host, "busy");
+    settleInvites(guest, "busy");
+    const room = { roomId: `room_${nextRoom++}`, hostId: host.playerId, guestId: guest.playerId, lastState: null, lastActivity: now() };
+    rooms.set(room.roomId, room);
+    for (const p of [host, guest]) {
+      p.roomId = room.roomId;
+      p.status = "in_game";
+      p.searchSince = 0;
+    }
+    for (const p of [host, guest]) tell(p, { t: "matched", ...roomView(room, p.playerId) });
+    log("match_start", { roomId: room.roomId });
+    broadcastOnline();
+    return room;
+  }
+
+  /** End a room. The player who left goes to `leaverStatus`; the other is told opponent_left and
+   * keeps playing (their game hands the side to the AI), so they are shown as "in_ai". */
+  function endRoom(room, leaverId = null) {
     rooms.delete(room.roomId);
     for (const id of [room.hostId, room.guestId]) {
       const p = players.get(id);
       if (!p || p.roomId !== room.roomId) continue;
       p.roomId = null;
-      if (p.status === "in_game") p.status = "lobby";
-      if (notify && p.conn) send(p.conn, { t: "opponent_left" });
-    }
-  }
-
-  function leaveRoom(p) {
-    const room = p.roomId ? rooms.get(p.roomId) : null;
-    p.roomId = null;
-    p.status = "lobby";
-    if (!room) return;
-    rooms.delete(room.roomId);
-    const opp = opponentOf(room, p.playerId);
-    if (opp && opp.roomId === room.roomId) {
-      opp.roomId = null;
-      opp.status = "lobby";
-      if (opp.conn) send(opp.conn, { t: "opponent_left" });
-    }
-  }
-
-  function makeRoom(host, guest) {
-    const room = { roomId: `room_${nextRoom++}`, hostId: host.playerId, guestId: guest.playerId, lastState: null, lastActivity: now() };
-    rooms.set(room.roomId, room);
-    for (const p of [host, guest]) {
-      if (p.roomId && p.roomId !== room.roomId) leaveRoom(p);
-      p.roomId = room.roomId;
-      p.status = "in_game";
-    }
-    for (const p of [host, guest]) send(p.conn, { t: "matched", ...roomView(room, p.playerId) });
-    log("match_start", { roomId: room.roomId });
-    return room;
-  }
-
-  function handleFind(p, msg) {
-    if (p.roomId) leaveRoom(p);
-    const targetId = cleanId(msg.targetPlayerId);
-    let partner = null;
-    for (const c of players.values()) {
-      if (c.playerId === p.playerId || !c.conn || c.roomId) continue;
-      if (targetId) {
-        if (c.playerId === targetId && (c.status === "waiting" || c.status === "lobby")) {
-          partner = c;
-          break;
-        }
-      } else if (c.status === "waiting") {
-        partner = c;
-        break;
+      if (id === leaverId) {
+        p.status = "lobby";
+      } else {
+        p.status = p.conn ? "in_ai" : "lobby";
+        tell(p, { t: "opponent_left" });
       }
     }
-    if (partner) {
-      // Same roles as before: the one already waiting (or challenged) hosts the simulation.
-      makeRoom(partner, p);
-    } else {
-      p.status = "waiting";
-      const anyOtherOnline = onlineList().some((o) => o.playerId !== p.playerId);
-      send(p.conn, { t: "find", matched: false, anyOtherOnline });
+  }
+
+  // ---- matchmaking --------------------------------------------------------------------------
+
+  function handleFind(p) {
+    if (p.roomId) endRoom(rooms.get(p.roomId), p.playerId);
+    dropOutgoing(p, "withdrawn");
+    let partner = null;
+    for (const c of players.values()) {
+      if (c === p || !isFree(c) || c.status !== "waiting") continue;
+      if (!partner || c.searchSince < partner.searchSince) partner = c; // longest waiting first
     }
+    if (partner) {
+      makeRoom(partner, p); // the one already waiting hosts, as before
+      return;
+    }
+    p.status = "waiting";
+    p.searchSince = now();
+    const others = onlineList().filter((o) => o.playerId !== p.playerId).length;
+    tell(p, { t: "searching", others });
     broadcastOnline();
+  }
+
+  function handleCancel(p) {
+    if (p.status === "waiting") {
+      p.status = "lobby";
+      p.searchSince = 0;
+    }
+    dropOutgoing(p, "withdrawn");
+    tell(p, { t: "cancelled" });
+    broadcastOnline();
+  }
+
+  function handleChallenge(p, msg) {
+    const target = players.get(cleanId(msg.targetPlayerId) || "");
+    const fail = (reason) => tell(p, { t: "challenge_failed", reason, name: target?.username ?? "Player" });
+    if (!target) return fail("unknown");
+    if (target === p) return fail("self");
+    if (!target.conn) return fail("offline");
+    if (!isFree(target)) return fail("busy");
+    if (p.roomId) endRoom(rooms.get(p.roomId), p.playerId);
+    // Both challenged each other: just start.
+    const back = invites.get(target.playerId);
+    if (back && back.targetId === p.playerId) {
+      makeRoom(target, p);
+      return;
+    }
+    dropOutgoing(p, "withdrawn");
+    if (p.status === "waiting") {
+      p.status = "lobby";
+      p.searchSince = 0;
+    }
+    invites.set(p.playerId, { targetId: target.playerId, at: now() });
+    tell(target, { t: "invite", from: publicPlayer(p) });
+    tell(p, { t: "invite_sent", to: target.playerId, name: target.username });
+    broadcastOnline();
+  }
+
+  function handleRespond(p, msg) {
+    const fromId = cleanId(msg.fromId) || "";
+    const inv = invites.get(fromId);
+    const from = players.get(fromId);
+    if (!inv || inv.targetId !== p.playerId || !from) {
+      tell(p, { t: "invite_gone", fromId });
+      return;
+    }
+    if (!msg.accept) {
+      invites.delete(fromId);
+      tell(from, { t: "challenge_failed", reason: "declined", name: p.username });
+      return;
+    }
+    if (!from.conn || from.roomId || from.status === "in_ai") {
+      invites.delete(fromId);
+      tell(p, { t: "invite_gone", fromId });
+      return;
+    }
+    if (p.roomId) endRoom(rooms.get(p.roomId), p.playerId);
+    invites.delete(fromId);
+    makeRoom(p, from); // the challenged player hosts, as before
   }
 
   function handleChat(p, msg) {
@@ -179,7 +260,7 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
     const t = now();
     const times = (chatTimes.get(p.playerId) || []).filter((x) => t - x < 60000);
     if (times.length >= LIMITS.chatPerMinute) {
-      send(p.conn, { t: "error", reason: "chat_rate_limited" });
+      tell(p, { t: "error", reason: "chat_rate_limited" });
       return;
     }
     times.push(t);
@@ -189,9 +270,55 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
     for (const o of players.values()) if (o.conn) send(o.conn, { t: "chat", messages: chat });
   }
 
-  /** A new socket. Nothing is known until its hello. */
+  // ---- transport ----------------------------------------------------------------------------
+
   function attach(conn) {
     connPlayer.set(conn, null);
+  }
+
+  function hello(conn, msg) {
+    const id = cleanId(msg.playerId);
+    if (!id) {
+      send(conn, { t: "error", reason: "bad_player_id" });
+      return;
+    }
+    let p = players.get(id);
+    if (!p) {
+      if (players.size >= LIMITS.maxPlayers) {
+        send(conn, { t: "error", reason: "server_full" });
+        return;
+      }
+      p = { playerId: id, username: "Commander", fighter: null, level: 1, status: "lobby", roomId: null, conn: null, offlineSince: 0, searchSince: 0 };
+      players.set(id, p);
+    }
+    if (p.conn && p.conn !== conn) {
+      // The same tab reconnected before its old socket closed: the new socket wins.
+      connPlayer.delete(p.conn);
+      try {
+        p.conn.close(4001, "replaced");
+      } catch {}
+    }
+    p.conn = conn;
+    p.offlineSince = 0;
+    p.username = cleanName(msg.username);
+    p.fighter = cleanFighter(msg.fighter);
+    p.level = Math.max(1, Math.min(999, Math.trunc(Number(msg.level) || 1)));
+    connPlayer.set(conn, id);
+    const room = p.roomId ? rooms.get(p.roomId) : null;
+    if (!room) {
+      p.roomId = null;
+      p.status = SETTABLE.has(msg.status) ? msg.status : "lobby";
+      p.searchSince = 0;
+    }
+    send(conn, { t: "welcome", playerId: id, room: room ? roomView(room, id) : null });
+    send(conn, { t: "chat", messages: chat });
+    if (room) {
+      const opp = opponentOf(room, id);
+      send(conn, { t: "opponent", online: Boolean(opp?.conn) });
+      tell(opp, { t: "opponent", online: true });
+      if (room.guestId === id && room.lastState) send(conn, { t: "state", state: room.lastState });
+    }
+    broadcastOnline();
   }
 
   function message(conn, raw) {
@@ -208,59 +335,15 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
       return;
     }
     if (!msg || typeof msg !== "object" || typeof msg.t !== "string") return;
-
     if (msg.t === "ping") {
       send(conn, { t: "pong", c: msg.c ?? null });
       return;
     }
-
-    let pid = connPlayer.get(conn);
     if (msg.t === "hello") {
-      const id = cleanId(msg.playerId);
-      if (!id) {
-        send(conn, { t: "error", reason: "bad_player_id" });
-        return;
-      }
-      let p = players.get(id);
-      if (!p) {
-        if (players.size >= LIMITS.maxPlayers) {
-          send(conn, { t: "error", reason: "server_full" });
-          return;
-        }
-        p = { playerId: id, username: "Commander", fighter: null, level: 1, status: "lobby", roomId: null, conn: null, offlineSince: 0 };
-        players.set(id, p);
-      }
-      if (p.conn && p.conn !== conn) {
-        // The same tab id reconnected (old socket not closed yet): the new socket wins.
-        connPlayer.delete(p.conn);
-        try {
-          p.conn.close(4001, "replaced");
-        } catch {}
-      }
-      p.conn = conn;
-      p.offlineSince = 0;
-      p.username = cleanName(msg.username);
-      p.fighter = cleanFighter(msg.fighter);
-      p.level = Math.max(1, Math.min(999, Math.trunc(Number(msg.level) || 1)));
-      connPlayer.set(conn, id);
-      const room = p.roomId ? rooms.get(p.roomId) : null;
-      if (!room) {
-        p.roomId = null;
-        if (STATUSES.has(msg.status) && msg.status !== "in_game") p.status = msg.status;
-        else p.status = "lobby";
-      }
-      send(conn, { t: "welcome", playerId: id, room: room ? roomView(room, id) : null });
-      send(conn, { t: "chat", messages: chat });
-      if (room) {
-        const opp = opponentOf(room, id);
-        send(conn, { t: "opponent", online: Boolean(opp?.conn) });
-        if (opp?.conn) send(opp.conn, { t: "opponent", online: true });
-        if (room.guestId === id && room.lastState) send(conn, { t: "state", state: room.lastState });
-      }
-      broadcastOnline();
+      hello(conn, msg);
       return;
     }
-
+    const pid = connPlayer.get(conn);
     const p = pid ? players.get(pid) : null;
     if (!p || p.conn !== conn) {
       send(conn, { t: "error", reason: "hello_first" });
@@ -275,25 +358,38 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
         broadcastOnline();
         return;
       case "status":
-        if (!p.roomId && STATUSES.has(msg.status) && msg.status !== "in_game") {
-          p.status = msg.status;
-          broadcastOnline();
-        }
-        return;
-      case "find":
-        handleFind(p, msg);
-        return;
-      case "leave":
-        leaveRoom(p);
+        if (p.roomId || !SETTABLE.has(msg.status)) return;
+        if (msg.status === "in_ai") settleInvites(p, "busy");
+        p.status = msg.status;
+        p.searchSince = 0;
         broadcastOnline();
         return;
+      case "find":
+        handleFind(p);
+        return;
+      case "cancel":
+        handleCancel(p);
+        return;
+      case "challenge":
+        handleChallenge(p, msg);
+        return;
+      case "respond":
+        handleRespond(p, msg);
+        return;
+      case "leave": {
+        const room = p.roomId ? rooms.get(p.roomId) : null;
+        if (room) endRoom(room, p.playerId);
+        else if (p.status === "in_ai" || p.status === "waiting") p.status = "lobby";
+        dropOutgoing(p, "withdrawn");
+        broadcastOnline();
+        return;
+      }
       case "state": {
         const room = p.roomId ? rooms.get(p.roomId) : null;
         if (!room || room.hostId !== p.playerId || !msg.state || typeof msg.state !== "object") return;
         room.lastState = msg.state;
         room.lastActivity = now();
-        const guest = players.get(room.guestId);
-        if (guest?.conn) send(guest.conn, { t: "state", state: msg.state });
+        tell(players.get(room.guestId), { t: "state", state: msg.state });
         return;
       }
       case "actions": {
@@ -302,8 +398,7 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
         const actions = msg.actions.filter((a) => a && typeof a === "object" && typeof a.type === "string").slice(0, LIMITS.maxActionsPerMsg);
         if (!actions.length) return;
         room.lastActivity = now();
-        const host = players.get(room.hostId);
-        if (host?.conn) send(host.conn, { t: "actions", actions });
+        tell(players.get(room.hostId), { t: "actions", actions });
         return;
       }
       case "chat":
@@ -321,28 +416,39 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
     if (!p || p.conn !== conn) return;
     p.conn = null;
     p.offlineSince = now();
+    settleInvites(p, "offline");
     const room = p.roomId ? rooms.get(p.roomId) : null;
     if (room) {
-      const opp = opponentOf(room, p.playerId);
-      if (opp?.conn) send(opp.conn, { t: "opponent", online: false });
-    } else if (p.status === "waiting") {
+      tell(opponentOf(room, p.playerId), { t: "opponent", online: false });
+    } else {
       p.status = "lobby";
+      p.searchSince = 0;
     }
     broadcastOnline();
   }
 
-  /** Call about once a second: ends rooms whose player stayed away past the grace. */
+  /** About once a second: expire challenges and rooms whose player stayed away past the grace. */
   function tick() {
     const t = now();
     let changed = false;
+    for (const [fromId, inv] of [...invites]) {
+      if (t - inv.at <= LIMITS.inviteMs) continue;
+      invites.delete(fromId);
+      const from = players.get(fromId);
+      const target = players.get(inv.targetId);
+      tell(from, { t: "challenge_failed", reason: "no_answer", name: target?.username ?? "Player" });
+      tell(target, { t: "invite_cancelled", fromId, reason: "expired" });
+    }
     for (const room of [...rooms.values()]) {
       const host = players.get(room.hostId);
       const guest = players.get(room.guestId);
       const hostGone = !host || (!host.conn && t - host.offlineSince > LIMITS.graceMs);
       const guestGone = !guest || (!guest.conn && t - guest.offlineSince > LIMITS.graceMs);
-      const idle = t - room.lastActivity > LIMITS.roomIdleMs;
-      if (hostGone || guestGone || idle) {
-        closeRoom(room);
+      if (hostGone || guestGone) {
+        endRoom(room, hostGone ? room.hostId : room.guestId);
+        changed = true;
+      } else if (t - room.lastActivity > LIMITS.roomIdleMs) {
+        endRoom(room);
         changed = true;
       }
     }
@@ -358,7 +464,7 @@ export function createHub({ now = () => Date.now(), log = () => {} } = {}) {
   function stats() {
     let sockets = 0;
     for (const p of players.values()) if (p.conn) sockets++;
-    return { players: players.size, sockets, rooms: rooms.size, chat: chat.length };
+    return { players: players.size, sockets, rooms: rooms.size, invites: invites.size, chat: chat.length };
   }
 
   return { attach, message, detach, tick, stats };

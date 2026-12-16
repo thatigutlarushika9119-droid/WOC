@@ -3,7 +3,8 @@
 // so online play works from GitHub Pages too. The functions the game calls are unchanged.
 
 const DEFAULT_BACKEND = 'wss://b-a.in/clrs/ws';
-const FIND_WAIT_MS = 2600;       // brief window for another online player to pair, then AI
+const SEARCH_MS = 20000;         // quick search: wait this long for an opponent, then the AI
+const CHALLENGE_MS = 25000;      // safety net; the server expires an unanswered challenge at 20 s
 const CONNECT_WAIT_MS = 3500;    // no backend within this -> play vs AI
 const HOST_SYNC_MS = 200;        // host sends its state 5 times a second
 const PING_MS = 15000;
@@ -37,12 +38,15 @@ function getTabPlayerId() {
   }
 }
 
-export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessages, WebSocketImpl, url, playerId: fixedId } = {}) {
+export function createNetworkClient({
+  onOnlineUpdate, onMatchedRoom, onChatMessages, onInvite, onInviteCancelled, onSearchUpdate,
+  WebSocketImpl, url, playerId: fixedId, searchMs = SEARCH_MS, challengeMs = CHALLENGE_MS
+} = {}) {
   const WS = WebSocketImpl || (typeof WebSocket !== 'undefined' ? WebSocket : null);
   const wsUrl = url || backendUrl();
   const playerId = fixedId || getTabPlayerId();
   let profile = { username: 'Commander', level: 1, fighter: null };
-  let status = 'lobby'; // 'lobby' | 'waiting' | 'in_game'
+  let status = 'lobby'; // 'lobby' | 'waiting' | 'in_game' | 'in_ai'
   let ws = null;
   let connected = false;
   let wanted = false;
@@ -54,7 +58,7 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
   let activeGame = null;
   let onFallback = null;
   let lastChatId = 0;
-  let pendingFind = null;      // { resolve, timer } while findMatchOrAI waits
+  let pendingMatch = null;     // { kind:'quick'|'challenge', resolve, timer } while findMatchOrAI waits
   const connectWaiters = [];
 
   function send(msg) {
@@ -68,7 +72,11 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
   }
 
   function hello() {
-    send({ t: 'hello', playerId, username: profile.username, fighter: profile.fighter, level: profile.level, status });
+    const shown = status === 'in_ai' ? 'in_ai' : 'lobby';
+    send({ t: 'hello', playerId, username: profile.username, fighter: profile.fighter, level: profile.level, status: shown });
+    // A quick search survives a reconnect; a challenge does not (the server dropped it).
+    if (pendingMatch?.kind === 'quick') send({ t: 'find' });
+    else if (pendingMatch?.kind === 'challenge') finishMatch({ mode: 'declined', reason: 'offline', name: pendingMatch.name });
   }
 
   function connect() {
@@ -149,10 +157,10 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
     return { roomId: msg.roomId, role: msg.role, opponentName: msg.opponentName, opponentFighter: msg.opponentFighter };
   }
 
-  function finishFind(result) {
-    if (!pendingFind) return false;
-    const { resolve, timer } = pendingFind;
-    pendingFind = null;
+  function finishMatch(result) {
+    if (!pendingMatch) return false;
+    const { resolve, timer } = pendingMatch;
+    pendingMatch = null;
     clearTimeout(timer);
     resolve(result);
     return true;
@@ -192,22 +200,30 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
         const room = roomFrom(msg);
         activeRoom = room;
         status = 'in_game';
-        if (!finishFind({ mode: 'pvp', ...room })) {
-          // Challenged (or paired) while in the lobby.
+        if (!finishMatch({ mode: 'pvp', ...room })) {
+          // An invite we accepted from the lobby.
           onMatchedRoom?.(room);
         }
         return;
       }
-      case 'find':
-        if (pendingFind && !msg.matched) {
-          if (!msg.anyOtherOnline) {
-            finishFind(null);
-          } else {
-            status = 'waiting';
-            clearTimeout(pendingFind.timer);
-            pendingFind.timer = setTimeout(() => finishFind(null), FIND_WAIT_MS);
-          }
+      case 'searching':
+        if (pendingMatch?.kind === 'quick') {
+          status = 'waiting';
+          onSearchUpdate?.({ others: msg.others || 0 });
         }
+        return;
+      case 'challenge_failed':
+        if (pendingMatch?.kind === 'challenge') {
+          status = 'lobby';
+          finishMatch({ mode: 'declined', reason: msg.reason || 'declined', name: msg.name || pendingMatch.name });
+        }
+        return;
+      case 'invite':
+        if (msg.from && msg.from.playerId) onInvite?.(msg.from);
+        return;
+      case 'invite_cancelled':
+      case 'invite_gone':
+        onInviteCancelled?.(msg.fromId, msg.reason || (msg.t === 'invite_gone' ? 'gone' : 'cancelled'));
         return;
       case 'state':
         if (activeRoom?.role === 'guest' && activeGame) activeGame.importGuestState(msg.state);
@@ -219,6 +235,7 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
         return;
       case 'opponent_left':
         endPvp(true);
+        status = 'in_ai'; // the server shows us as playing the AI now
         return;
       default:
         // pong, opponent {online}, error: nothing to do
@@ -242,18 +259,52 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
     return send({ t: 'chat', text: clean });
   }
 
-  async function findMatchOrAI(targetPlayerId = null) {
-    if (!(await waitConnected(CONNECT_WAIT_MS))) return { mode: 'ai' };
-    if (pendingFind) finishFind(null);
+  /**
+   * Quick match (no target) or challenge a player. Resolves to one of:
+   *   { mode:'pvp', roomId, role, opponentName, opponentFighter }
+   *   { mode:'ai' }                       no backend, nobody joined within 20 s, or "Play AI now"
+   *   { mode:'cancelled' }                the player pressed Cancel
+   *   { mode:'declined', reason, name }   challenge refused: declined|busy|offline|no_answer|self|unknown
+   */
+  async function findMatchOrAI(targetPlayerId = null, { name = 'Player' } = {}) {
+    if (pendingMatch) finishMatch({ mode: 'cancelled' });
+    if (!(await waitConnected(CONNECT_WAIT_MS))) {
+      return targetPlayerId ? { mode: 'declined', reason: 'offline_self', name } : { mode: 'ai' };
+    }
+    const kind = targetPlayerId ? 'challenge' : 'quick';
     const result = await new Promise((resolve) => {
-      pendingFind = { resolve, timer: setTimeout(() => finishFind(null), CONNECT_WAIT_MS) };
-      status = 'waiting';
-      if (!send({ t: 'find', targetPlayerId })) finishFind(null);
+      const ms = kind === 'quick' ? searchMs : challengeMs;
+      pendingMatch = {
+        kind,
+        name,
+        resolve,
+        timer: setTimeout(() => finishMatch(kind === 'quick' ? { mode: 'ai' } : { mode: 'declined', reason: 'no_answer', name }), ms)
+      };
+      const ok = kind === 'quick' ? send({ t: 'find' }) : send({ t: 'challenge', targetPlayerId });
+      if (!ok) finishMatch(kind === 'quick' ? { mode: 'ai' } : { mode: 'declined', reason: 'offline_self', name });
     });
-    if (result && result.mode === 'pvp') return result;
-    // No online opponent joined: play vs AI
-    await leaveRoom();
-    return { mode: 'ai' };
+    if (result.mode !== 'pvp') {
+      send({ t: 'cancel' });
+      status = 'lobby';
+    }
+    return result;
+  }
+
+  /** Stop a running search or challenge: `playAI` resolves it as { mode:'ai' }, else 'cancelled'. */
+  function cancelMatch(playAI = false) {
+    finishMatch(playAI ? { mode: 'ai' } : { mode: 'cancelled' });
+  }
+
+  /** Answer an invite. Accepting starts the match (onMatchedRoom, or a pending search resolves). */
+  function respondInvite(fromId, accept) {
+    send({ t: 'respond', fromId, accept: Boolean(accept) });
+  }
+
+  /** Tell others this player is busy with the AI (cannot be challenged) or back in the lobby. */
+  function setPlayingAI(on) {
+    if (activeRoom) return;
+    status = on ? 'in_ai' : 'lobby';
+    send({ t: 'status', status });
   }
 
   function startPvpSync(room, game, onDisconnectFallback) {
@@ -324,7 +375,7 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
     clearInterval(pingTimer);
     pingTimer = null;
     stopPvpSync();
-    if (pendingFind) finishFind(null);
+    if (pendingMatch) finishMatch({ mode: 'cancelled' });
     const sock = ws;
     ws = null;
     connected = false;
@@ -341,6 +392,9 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
     setIdentity,
     startPolling,
     findMatchOrAI,
+    cancelMatch,
+    respondInvite,
+    setPlayingAI,
     startPvpSync,
     stopPvpSync,
     queueGuestAction,

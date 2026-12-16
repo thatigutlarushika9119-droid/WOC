@@ -1298,7 +1298,7 @@ export function createGame({ canvas, grassland, callbacks }) {
 
   function findTappedHome(wx, wy) {
     const { width: w, height: h } = grassland.getSize();
-    const hitRadius = 30 / Math.min(1, camera.zoom);
+    const hitRadius = 34 / Math.max(0.25, camera.zoom);
     for (const b of state.players.p1.buildings) {
       if (b.typeId === 'home' && b.built) {
         if (dist(wx, wy, b.nx * w, b.ny * h) <= hitRadius) {
@@ -1316,6 +1316,12 @@ export function createGame({ canvas, grassland, callbacks }) {
 
     const { sx, sy } = toScreenCoords(e.clientX, e.clientY);
     activePointers.set(e.pointerId, { sx, sy });
+    // Keep receiving this finger's events even if it slides off the canvas or over the HUD.
+    try {
+      canvas.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Not supported: fine.
+    }
 
     if (activePointers.size === 2) {
       // Begin pinch-to-zoom
@@ -1376,7 +1382,7 @@ export function createGame({ canvas, grassland, callbacks }) {
     }
 
     if (tapState && tapState.pointerId === e.pointerId) {
-      if (dist(sx, sy, tapState.x, tapState.y) > 14) {
+      if (dist(sx, sy, tapState.x, tapState.y) > 18) {
         tapState.moved = true;
       }
     }
@@ -1395,24 +1401,34 @@ export function createGame({ canvas, grassland, callbacks }) {
     }
   });
 
+  // Finger-sized hit area: about 30 screen pixels at any zoom, nearest unit wins (soldiers first
+  // on a tie). The old 18 px around a moving worker missed most real taps on phones.
+  const TAP_RADIUS_PX = 30;
+
   function findTappedUnit(wx, wy) {
     const { width: w, height: h } = grassland.getSize();
-    const hitRadius = 18 / Math.min(1, camera.zoom);
+    const hitRadius = TAP_RADIUS_PX / Math.max(0.25, camera.zoom);
     const p1 = state.players.p1;
+    let best = null;
+    let bestD = hitRadius;
 
     for (let i = p1.soldiers.length - 1; i >= 0; i--) {
       const s = p1.soldiers[i];
-      if (dist(wx, wy, s.nx * w, s.ny * h) <= hitRadius) {
-        return { kind: 'soldier', id: s.id, unit: s };
+      const d = dist(wx, wy, s.nx * w, s.ny * h);
+      if (d <= bestD) {
+        bestD = d;
+        best = { kind: 'soldier', id: s.id, unit: s };
       }
     }
     for (let i = p1.workers.length - 1; i >= 0; i--) {
       const u = p1.workers[i];
-      if (dist(wx, wy, u.nx * w, u.ny * h) <= hitRadius) {
-        return { kind: 'worker', id: u.id, unit: u };
+      const d = dist(wx, wy, u.nx * w, u.ny * h);
+      if (d < bestD) {
+        bestD = d;
+        best = { kind: 'worker', id: u.id, unit: u };
       }
     }
-    return null;
+    return best;
   }
 
   function moveSelectedUnitTo(nx, ny) {
@@ -1607,6 +1623,12 @@ export function createGame({ canvas, grassland, callbacks }) {
       return;
     }
 
+    // 4b. Tap empty ground on your own half -> Build menu (a tap should never do nothing).
+    if (ny >= 0.54) {
+      callbacks.onOpenBuildMenu?.();
+      return;
+    }
+
     // 5. Tap upper half after 1:00 -> Send scout to explore
     if (ny < 0.5) {
       if (networkMode === 'pvp_guest') {
@@ -1628,7 +1650,13 @@ export function createGame({ canvas, grassland, callbacks }) {
   }
 
   canvas.addEventListener('pointerup', handlePointerRelease);
-  canvas.addEventListener('pointercancel', handlePointerRelease);
+  // The browser took the touch (e.g. a system gesture): forget it, never act on it.
+  canvas.addEventListener('pointercancel', (e) => {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) pinchState = null;
+    if (dragPan && dragPan.pointerId === e.pointerId) dragPan = null;
+    if (tapState && tapState.pointerId === e.pointerId) tapState = null;
+  });
 
   canvas.addEventListener('wheel', (e) => {
     if (!running) return;
@@ -1675,6 +1703,7 @@ export function createGame({ canvas, grassland, callbacks }) {
     dispatchScout,
     getSnapshot: () => ({
       elapsedSec: state.elapsedSec,
+      matchEnded: state.matchEnded,
       phase: getPhase(),
       zoom: camera.zoom,
       p1: state.players.p1,

@@ -16,6 +16,8 @@ function client(env, name, extra = {}) {
   const net = createNetworkClient({
     WebSocketImpl: env.FakeWS,
     playerId: `p_test${nextId++}`,
+    searchMs: 600,
+    challengeMs: 1500,
     url: "ws://test",
     onOnlineUpdate: (l) => seen.online.push(l),
     onMatchedRoom: (r) => seen.matched.push(r),
@@ -35,6 +37,15 @@ function fakeGame(label) {
   return g;
 }
 
+async function pair(env) {
+  const a = await online(env, "Asha");
+  const b = await online(env, "Bala");
+  const pa = a.net.findMatchOrAI();
+  await sleep(20);
+  const [ra, rb] = await Promise.all([pa, b.net.findMatchOrAI()]);
+  return { a, b, ra, rb };
+}
+
 async function online(env, name) {
   const c = client(env, name);
   await flush();
@@ -43,13 +54,20 @@ async function online(env, name) {
   return c;
 }
 
-test("alone online: findMatchOrAI falls back to the AI at once", async () => {
+test("alone online: the search waits, then the AI steps in (searchMs); Play AI now is instant", async () => {
   const env = setup();
   const a = await online(env, "Asha");
   const t0 = Date.now();
-  const r = await a.net.findMatchOrAI();
-  assert.deepEqual(r, { mode: "ai" });
-  assert.ok(Date.now() - t0 < 500, "no waiting when nobody else is online");
+  assert.deepEqual(await a.net.findMatchOrAI(), { mode: "ai" });
+  assert.ok(Date.now() - t0 >= 550);
+  const p = a.net.findMatchOrAI();
+  await flush();
+  a.net.cancelMatch(true);
+  assert.deepEqual(await p, { mode: "ai" });
+  const q = a.net.findMatchOrAI();
+  await flush();
+  a.net.cancelMatch(false);
+  assert.deepEqual(await q, { mode: "cancelled" });
 });
 
 test("no backend reachable: AI after the connect wait", async () => {
@@ -62,8 +80,7 @@ test("no backend reachable: AI after the connect wait", async () => {
     close() {}
   }
   const a = client(env, "Asha", { WebSocketImpl: DeadWS });
-  const r = await a.net.findMatchOrAI();
-  assert.deepEqual(r, { mode: "ai" });
+  assert.deepEqual(await a.net.findMatchOrAI(), { mode: "ai" });
 });
 
 test("quick match: two players searching pair up, the first hosts; presence shows names", async () => {
@@ -81,37 +98,65 @@ test("quick match: two players searching pair up, the first hosts; presence show
   assert.equal(rb.role, "guest");
   assert.equal(ra.opponentName, "Bala");
   assert.equal(rb.opponentFighter.emoji, "🔥");
-  assert.equal(a.seen.matched.length + b.seen.matched.length, 0, "the searchers resolve their find, no double launch");
+  assert.equal(a.seen.matched.length + b.seen.matched.length, 0, "no double launch");
 });
 
-test("someone online but not searching: wait the brief window, then AI", async () => {
+test("challenge: invite arrives, accept starts the match (challenged hosts); decline is reported", async () => {
   const env = setup();
-  const a = await online(env, "Asha");
-  await online(env, "Bala");
-  const t0 = Date.now();
-  const r = await a.net.findMatchOrAI();
-  assert.deepEqual(r, { mode: "ai" });
-  assert.ok(Date.now() - t0 >= 2500);
-});
-
-test("challenge: the challenged player in the lobby gets onMatchedRoom as host", async () => {
-  const env = setup();
-  const a = await online(env, "Asha");
+  const invites = [];
+  const a = client(env, "Asha", { onInvite: (f) => invites.push(f) });
+  await flush();
+  a.net.setIdentity({ username: "Asha", level: 1 });
   const b = await online(env, "Bala");
-  const r = await b.net.findMatchOrAI(a.net.playerId);
+  const p = b.net.findMatchOrAI(a.net.playerId, { name: "Asha" });
+  await flush();
+  assert.equal(invites.length, 1);
+  assert.equal(invites[0].username, "Bala");
+  a.net.respondInvite(invites[0].playerId, true);
+  const r = await p;
   assert.equal(r.mode, "pvp");
   assert.equal(r.role, "guest");
   assert.equal(a.seen.matched.length, 1);
   assert.equal(a.seen.matched[0].role, "host");
-  assert.equal(a.seen.matched[0].opponentName, "Bala");
+  // Both leave, then a declined challenge.
+  await a.net.leaveRoom();
+  await b.net.leaveRoom();
+  await flush();
+  const p2 = b.net.findMatchOrAI(a.net.playerId, { name: "Asha" });
+  await flush();
+  a.net.respondInvite(invites.at(-1).playerId, false);
+  assert.deepEqual(await p2, { mode: "declined", reason: "declined", name: "Asha" });
+});
+
+test("challenge a player who is playing the AI: refused as busy, nobody is interrupted", async () => {
+  const env = setup();
+  const invites = [];
+  const a = client(env, "Asha", { onInvite: (f) => invites.push(f) });
+  await flush();
+  a.net.setIdentity({ username: "Asha", level: 1 });
+  a.net.setPlayingAI(true);
+  const b = await online(env, "Bala");
+  assert.equal(b.seen.online.at(-1)[0].status, "in_ai");
+  const r = await b.net.findMatchOrAI(a.net.playerId, { name: "Asha" });
+  assert.deepEqual(r, { mode: "declined", reason: "busy", name: "Asha" });
+  assert.equal(invites.length, 0);
+});
+
+test("an unanswered challenge is reported as no answer and the prompt is withdrawn", async () => {
+  const env = setup();
+  const cancelled = [];
+  const a = client(env, "Asha", { onInviteCancelled: (id, why) => cancelled.push(why) });
+  await flush();
+  const b = await online(env, "Bala");
+  const r = await b.net.findMatchOrAI(a.net.playerId, { name: "Asha" });
+  assert.deepEqual(r, { mode: "declined", reason: "no_answer", name: "Asha" });
+  await flush();
+  assert.deepEqual(cancelled, ["withdrawn"]);
 });
 
 test("PvP sync: host state reaches the guest game, guest actions reach the host game", async () => {
   const env = setup();
-  const a = await online(env, "Asha");
-  const b = await online(env, "Bala");
-  const rb = await b.net.findMatchOrAI(a.net.playerId);
-  const ra = a.seen.matched[0];
+  const { a, b, ra, rb } = await pair(env);
   const ga = fakeGame("host");
   const gb = fakeGame("guest");
   a.net.startPvpSync(ra, ga, () => {});
@@ -127,11 +172,9 @@ test("PvP sync: host state reaches the guest game, guest actions reach the host 
 
 test("opponent leaves: the other side's fallback runs (AI takes over)", async () => {
   const env = setup();
-  const a = await online(env, "Asha");
-  const b = await online(env, "Bala");
-  const rb = await b.net.findMatchOrAI(a.net.playerId);
+  const { a, b, ra, rb } = await pair(env);
   let fellBack = 0;
-  a.net.startPvpSync(a.seen.matched[0], fakeGame("h"), () => fellBack++);
+  a.net.startPvpSync(ra, fakeGame("h"), () => fellBack++);
   b.net.startPvpSync(rb, fakeGame("g"), () => {});
   await b.net.leaveRoom();
   await flush();
@@ -140,11 +183,9 @@ test("opponent leaves: the other side's fallback runs (AI takes over)", async ()
 
 test("a dropped connection reconnects and resumes the same match", async () => {
   const env = setup();
-  const a = await online(env, "Asha");
-  const b = await online(env, "Bala");
-  const rb = await b.net.findMatchOrAI(a.net.playerId);
+  const { a, b, ra, rb } = await pair(env);
   const gb = fakeGame("g");
-  a.net.startPvpSync(a.seen.matched[0], fakeGame("h"), () => {});
+  a.net.startPvpSync(ra, fakeGame("h"), () => {});
   b.net.startPvpSync(rb, gb, () => {});
   const bSock = env.sockets.filter((s) => s.readyState === 1).at(-1);
   bSock.close();

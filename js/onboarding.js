@@ -167,12 +167,13 @@ export function runStartupFlow({ onStartBattle, onUpdateIdentity, onChallengePla
 
     if (onlinePlayers.length > 0) {
       for (const op of onlinePlayers) {
-        const statusText = op.status === 'waiting' ? 'Waiting for Battle' : op.status === 'in_game' ? 'In Battle' : 'Online';
+        const statusText = op.status === 'waiting' ? 'Looking for a battle' : op.status === 'in_game' ? 'In a battle' : op.status === 'in_ai' ? 'Playing the AI' : 'Online';
+        const free = op.status === 'lobby' || op.status === 'waiting';
         html += `
           <div class="player-chip">
-            <strong>🟢 ${escapeHtml(op.username || 'Player')}</strong>
+            <strong>${free ? '🟢' : '🔴'} ${escapeHtml(op.username || 'Player')}</strong>
             <small>⭐ Lv. ${op.level || 1} • ${statusText}</small>
-            ${op.status !== 'in_game' ? `<button type="button" class="challenge-btn" data-challenge-id="${escapeHtml(op.playerId)}">⚔️ Play Online</button>` : ''}
+            ${free ? `<button type="button" class="challenge-btn" data-challenge-id="${escapeHtml(op.playerId)}">⚔️ Challenge</button>` : '<small class="busy-note">Busy — try again soon</small>'}
           </div>
         `;
       }

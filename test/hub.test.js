@@ -34,29 +34,127 @@ test("commands before hello are refused; bad ids and bad json are refused", asyn
   assert.equal(last(a, "pong").c, 7);
 });
 
-test("quick match: alone -> find{matched:false}; second finder pairs with the waiting one as host", async () => {
+test("quick match: alone -> searching; the next searcher pairs with the one waiting longest, who hosts", async () => {
   const env = setup();
   const a = await player(env, "p_aaaa", "Asha");
   a.send(JSON.stringify({ t: "find" }));
-  assert.deepEqual(last(a, "find"), { t: "find", matched: false, anyOtherOnline: false });
-  const b = await player(env, "p_bbbb", "Bala");
-  b.send(JSON.stringify({ t: "find" }));
-  const ma = last(a, "matched");
-  const mb = last(b, "matched");
-  assert.equal(ma.role, "host");
-  assert.equal(mb.role, "guest");
-  assert.equal(ma.roomId, mb.roomId);
-  assert.equal(ma.opponentName, "Bala");
-  assert.equal(mb.opponentName, "Asha");
+  assert.deepEqual(last(a, "searching"), { t: "searching", others: 0 });
+  env.advance(1000);
+  const c = await player(env, "p_cccc", "Chitra");
+  c.send(JSON.stringify({ t: "find" }));
+  // c pairs with a (the only one searching).
+  assert.equal(last(a, "matched").role, "host");
+  assert.equal(last(c, "matched").role, "guest");
+  assert.equal(last(c, "matched").opponentName, "Asha");
+  // A third and fourth searcher pair with each other, never with the busy pair.
+  const d = await player(env, "p_dddd", "Dev");
+  d.send(JSON.stringify({ t: "find" }));
+  assert.equal(last(d, "searching").others, 2);
+  const e = await player(env, "p_eeee", "Esha");
+  e.send(JSON.stringify({ t: "find" }));
+  assert.equal(last(e, "matched").opponentName, "Dev");
 });
 
-test("challenge: a target in the lobby is paired and hosts", async () => {
+test("busy players cannot be matched: a player in PvP or playing the AI is never paired or challenged", async () => {
   const env = setup();
   const a = await player(env, "p_aaaa", "Asha");
   const b = await player(env, "p_bbbb", "Bala");
-  b.send(JSON.stringify({ t: "find", targetPlayerId: "p_aaaa" }));
+  a.send(JSON.stringify({ t: "find" }));
+  b.send(JSON.stringify({ t: "find" })); // a+b in battle
+  const c = await player(env, "p_cccc", "Chitra");
+  c.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" }));
+  assert.deepEqual(last(c, "challenge_failed"), { t: "challenge_failed", reason: "busy", name: "Asha" });
+  const d = await player(env, "p_dddd", "Dev");
+  d.send(JSON.stringify({ t: "status", status: "in_ai" }));
+  c.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_dddd" }));
+  assert.equal(last(c, "challenge_failed").reason, "busy");
+  c.send(JSON.stringify({ t: "find" }));
+  assert.equal(last(c, "searching").others, 3, "searching, not paired with anyone busy");
+  assert.equal(last(c, "matched"), undefined);
+  const seen = last(c, "online").players;
+  assert.deepEqual(Object.fromEntries(seen.map((p) => [p.username, p.status])), { Asha: "in_game", Bala: "in_game", Dev: "in_ai" });
+});
+
+test("challenge: invite -> accept starts the match, the challenged player hosts", async () => {
+  const env = setup();
+  const a = await player(env, "p_aaaa", "Asha");
+  const b = await player(env, "p_bbbb", "Bala");
+  b.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" }));
+  assert.equal(last(b, "invite_sent").name, "Asha");
+  assert.equal(last(a, "invite").from.username, "Bala");
+  assert.equal(last(a, "matched"), undefined, "nobody is pulled into a battle without accepting");
+  a.send(JSON.stringify({ t: "respond", fromId: "p_bbbb", accept: true }));
   assert.equal(last(a, "matched").role, "host");
   assert.equal(last(b, "matched").role, "guest");
+});
+
+test("challenge: decline, no answer (20 s), challenger cancels, target goes offline", async () => {
+  const env = setup();
+  const a = await player(env, "p_aaaa", "Asha");
+  const b = await player(env, "p_bbbb", "Bala");
+  b.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" }));
+  a.send(JSON.stringify({ t: "respond", fromId: "p_bbbb", accept: false }));
+  assert.deepEqual(last(b, "challenge_failed"), { t: "challenge_failed", reason: "declined", name: "Asha" });
+
+  b.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" }));
+  env.advance(LIMITS.inviteMs + 1000);
+  assert.equal(last(b, "challenge_failed").reason, "no_answer");
+  assert.equal(last(a, "invite_cancelled").reason, "expired");
+
+  b.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" }));
+  b.send(JSON.stringify({ t: "cancel" }));
+  assert.equal(last(a, "invite_cancelled").reason, "withdrawn");
+  a.send(JSON.stringify({ t: "respond", fromId: "p_bbbb", accept: true }));
+  assert.ok(last(a, "invite_gone"), "accepting a withdrawn challenge does nothing");
+  assert.equal(last(a, "matched"), undefined);
+
+  b.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" }));
+  a.close();
+  assert.equal(last(b, "challenge_failed").reason, "offline");
+});
+
+test("challenge: both challenge each other -> the match just starts", async () => {
+  const env = setup();
+  const a = await player(env, "p_aaaa", "Asha");
+  const b = await player(env, "p_bbbb", "Bala");
+  a.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_bbbb" }));
+  b.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" }));
+  assert.ok(last(a, "matched"));
+  assert.ok(last(b, "matched"));
+});
+
+test("starting a match settles every other invite of both players", async () => {
+  const env = setup();
+  const a = await player(env, "p_aaaa", "Asha");
+  const b = await player(env, "p_bbbb", "Bala");
+  const c = await player(env, "p_cccc", "Chitra");
+  const d = await player(env, "p_dddd", "Dev");
+  c.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" })); // c -> a (pending)
+  a.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_dddd" })); // a -> d (pending)
+  b.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" })); // b -> a
+  a.send(JSON.stringify({ t: "respond", fromId: "p_bbbb", accept: true })); // a+b battle
+  assert.equal(last(c, "challenge_failed").reason, "busy");
+  assert.equal(last(d, "invite_cancelled").fromId, "p_aaaa");
+  d.send(JSON.stringify({ t: "respond", fromId: "p_aaaa", accept: true }));
+  assert.ok(last(d, "invite_gone"));
+  assert.equal(last(d, "matched"), undefined);
+});
+
+test("a searching player who accepts a challenge stops searching; cancel stops a search", async () => {
+  const env = setup();
+  const a = await player(env, "p_aaaa", "Asha");
+  const b = await player(env, "p_bbbb", "Bala");
+  a.send(JSON.stringify({ t: "find" }));
+  b.send(JSON.stringify({ t: "challenge", targetPlayerId: "p_aaaa" }));
+  a.send(JSON.stringify({ t: "respond", fromId: "p_bbbb", accept: true }));
+  assert.ok(last(a, "matched"));
+  const c = await player(env, "p_cccc", "Chitra");
+  c.send(JSON.stringify({ t: "find" }));
+  c.send(JSON.stringify({ t: "cancel" }));
+  assert.ok(last(c, "cancelled"));
+  const d = await player(env, "p_dddd", "Dev");
+  d.send(JSON.stringify({ t: "find" }));
+  assert.equal(last(d, "matched"), undefined, "a cancelled search is not matched");
 });
 
 test("relay: host state goes to the guest, guest actions go to the host, nobody else", async () => {
@@ -64,12 +162,12 @@ test("relay: host state goes to the guest, guest actions go to the host, nobody 
   const a = await player(env, "p_aaaa", "Asha");
   const b = await player(env, "p_bbbb", "Bala");
   const c = await player(env, "p_cccc", "Chitra");
-  b.send(JSON.stringify({ t: "find", targetPlayerId: "p_aaaa" }));
+  a.send(JSON.stringify({ t: "find" }));
+  b.send(JSON.stringify({ t: "find" }));
   a.send(JSON.stringify({ t: "state", state: { elapsedSec: 5, players: {} } }));
   assert.equal(last(b, "state").state.elapsedSec, 5);
   b.send(JSON.stringify({ t: "actions", actions: [{ type: "build", typeId: "home" }, 7, null] }));
   assert.deepEqual(last(a, "actions").actions, [{ type: "build", typeId: "home" }]);
-  // Roles are enforced: the guest cannot push state, the host cannot push actions.
   b.send(JSON.stringify({ t: "state", state: { elapsedSec: 99 } }));
   assert.equal(last(a, "state"), undefined);
   a.send(JSON.stringify({ t: "actions", actions: [{ type: "x" }] }));
@@ -82,7 +180,8 @@ test("drop and return inside the grace keeps the match; the guest gets the lates
   const env = setup();
   const a = await player(env, "p_aaaa", "Asha");
   const b = await player(env, "p_bbbb", "Bala");
-  b.send(JSON.stringify({ t: "find", targetPlayerId: "p_aaaa" }));
+  a.send(JSON.stringify({ t: "find" }));
+  b.send(JSON.stringify({ t: "find" }));
   a.send(JSON.stringify({ t: "state", state: { elapsedSec: 10, players: {} } }));
   b.close();
   assert.equal(last(a, "opponent").online, false);
@@ -95,28 +194,34 @@ test("drop and return inside the grace keeps the match; the guest gets the lates
   assert.equal(last(a, "opponent_left"), undefined);
 });
 
-test("away past the grace: the other side is told opponent_left and returns to the lobby", async () => {
+test("away past the grace: the other side is told opponent_left and is shown playing the AI", async () => {
   const env = setup();
   const a = await player(env, "p_aaaa", "Asha");
   const b = await player(env, "p_bbbb", "Bala");
-  b.send(JSON.stringify({ t: "find", targetPlayerId: "p_aaaa" }));
+  const c = await player(env, "p_cccc", "Chitra");
+  a.send(JSON.stringify({ t: "find" }));
+  b.send(JSON.stringify({ t: "find" }));
   b.close();
   env.advance(LIMITS.graceMs + 1000);
   assert.ok(last(a, "opponent_left"));
+  assert.equal(last(c, "online").players.find((p) => p.playerId === "p_aaaa").status, "in_ai");
   const b2 = await player(env, "p_bbbb", "Bala");
   assert.equal(last(b2, "welcome").room, null);
 });
 
-test("leave ends the room for both; a new find works afterwards", async () => {
+test("leave ends the room for both; the leaver is free, the other keeps playing the AI", async () => {
   const env = setup();
   const a = await player(env, "p_aaaa", "Asha");
   const b = await player(env, "p_bbbb", "Bala");
-  b.send(JSON.stringify({ t: "find", targetPlayerId: "p_aaaa" }));
+  a.send(JSON.stringify({ t: "find" }));
+  b.send(JSON.stringify({ t: "find" }));
   a.send(JSON.stringify({ t: "leave" }));
   assert.ok(last(b, "opponent_left"));
-  b.send(JSON.stringify({ t: "find" }));
-  assert.equal(last(b, "find").matched, false);
-  assert.equal(last(b, "find").anyOtherOnline, true);
+  const c = await player(env, "p_cccc", "Chitra");
+  const st = Object.fromEntries(last(c, "online").players.map((p) => [p.username, p.status]));
+  assert.deepEqual(st, { Asha: "lobby", Bala: "in_ai" });
+  b.send(JSON.stringify({ t: "leave" })); // back to the lobby from the AI game
+  assert.equal(last(c, "online").players.find((p) => p.username === "Bala").status, "lobby");
 });
 
 test("a second socket with the same tab id replaces the first", async () => {

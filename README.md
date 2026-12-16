@@ -34,6 +34,11 @@ Online presence, quick match, challenges, live PvP and chat go through the backe
 (a Cloudflare Worker with one Durable Object, `wss://b-a.in/clrs/ws`). It works from GitHub Pages
 and from `localhost`. If the backend can't be reached, the game falls back to playing the AI.
 
+- **Start Battle** searches for up to 20 seconds and pairs you with whoever has waited longest
+  (Play AI now / Cancel while it searches); nobody found means a battle against the AI.
+- **Challenge** sends an invite: the other player gets Accept / Decline (20 s to answer).
+  Players already in a battle — against a person or the AI — show as busy and can't be
+  challenged or matched. If two players challenge each other, the match just starts.
 - The player who was already waiting (or was challenged) hosts the match; the host's game sends
   its state 5 times a second and the guest's moves go straight to the host.
 - A player who loses signal has 12 seconds to come back; after that the AI takes over.

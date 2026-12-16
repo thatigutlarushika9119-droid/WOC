@@ -1,4 +1,4 @@
-const CACHE_NAME = 'woc-cache-v16';
+const CACHE_NAME = 'woc-cache-v17';
 
 const APP_SHELL = [
   './',
@@ -11,6 +11,7 @@ const APP_SHELL = [
   './js/game.js',
   './js/grassland.js',
   './js/network.js',
+  './js/matchmaking-ui.js',
   './js/onboarding.js',
   './js/pwa.js',
   './js/ui.js',
