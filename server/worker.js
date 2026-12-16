@@ -5,6 +5,9 @@
 import { createHub } from "./hub.js";
 
 const PREFIX = "/clrs";
+// Bump when the client<->server messages change: a running Durable Object keeps its old code
+// while players are connected, so a new protocol gets a fresh hub instance by name.
+export const PROTOCOL = 2;
 
 // Pages the game may be played from. Anything else is refused (another site cannot reuse the
 // backend). Localhost is allowed for her local preview (serve.ps1, any port).
@@ -39,7 +42,7 @@ async function handle(request, env) {
   const url = new URL(request.url);
   let path = url.pathname;
   if (path === PREFIX || path.startsWith(PREFIX + "/")) path = path.slice(PREFIX.length) || "/";
-  const hub = () => env.CLRS_HUB.get(env.CLRS_HUB.idFromName("main"));
+  const hub = () => env.CLRS_HUB.get(env.CLRS_HUB.idFromName(`main-v${PROTOCOL}`));
 
   if (path === "/ws") {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json({ error: "websocket_required" }, 426);
