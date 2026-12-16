@@ -1,4 +1,4 @@
-const CACHE_NAME = 'woc-cache-v14';
+const CACHE_NAME = 'woc-cache-v15';
 
 const APP_SHELL = [
   './',

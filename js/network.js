@@ -23,6 +23,15 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
   let activeRoom = null;
   let guestActionQueue = [];
   let lastChatCount = 0;
+  let backendAvailable = true;
+
+  function disableStaticHostPolling() {
+    backendAvailable = false;
+    clearInterval(presenceTimer);
+    clearInterval(chatTimer);
+    presenceTimer = null;
+    chatTimer = null;
+  }
 
   async function postJson(url, payload) {
     const res = await fetch(url, {
@@ -30,11 +39,16 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return res.json();
   }
 
   async function pollPresence() {
+    if (!backendAvailable) return;
     try {
       const data = await postJson('./api/presence', {
         playerId,
@@ -50,14 +64,22 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
         status = 'in_game';
         onMatchedRoom?.(data.matchedRoom);
       }
-    } catch {
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 405)) {
+        disableStaticHostPolling();
+      }
       onOnlineUpdate?.([]);
     }
   }
 
   async function pollChat() {
+    if (!backendAvailable) return;
     try {
       const res = await fetch('./api/chat');
+      if (res.status === 404 || res.status === 405) {
+        disableStaticHostPolling();
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json();
       const msgs = data.messages || [];
@@ -90,6 +112,7 @@ export function createNetworkClient({ onOnlineUpdate, onMatchedRoom, onChatMessa
   }
 
   async function findMatchOrAI(targetPlayerId = null) {
+    if (!backendAvailable) return { mode: 'ai' };
     try {
       const data = await postJson('./api/match/find', {
         playerId,
