@@ -1,0 +1,4 @@
+.server.pid
+*.log
+.DS_Store
+Thumbs.db

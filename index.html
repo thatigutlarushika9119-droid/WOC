@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#2d5f27">
+  <meta name="description" content="WOC — War of Colors. A mobile-first tactical color strategy PWA.">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="WOC">
+
+  <title>WOC — War of Colors</title>
+
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Intro Video Screen (Plays every time game opens) -->
+    <section id="intro-screen" class="intro-screen" aria-label="WOC Intro Video">
+      <video
+        id="intro-video"
+        class="intro-video"
+        muted
+        playsinline
+        preload="auto"
+      ></video>
+      <div class="intro-progress-wrap" aria-hidden="true">
+        <div id="intro-progress-bar" class="intro-progress-bar"></div>
+      </div>
+      <div class="intro-controls">
+        <button id="intro-sound-btn" class="intro-pill-btn" type="button">🔇 Sound Off</button>
+        <span id="intro-timer-pill" class="intro-timer-pill">10s</span>
+        <button id="intro-skip-btn" class="intro-pill-btn intro-skip-btn" type="button">Skip Intro ▶</button>
+      </div>
+    </section>
+
+    <!-- First-Time Colorful Login Screen -->
+    <section id="login-screen" class="login-screen" hidden aria-label="Player Registration">
+      <div class="aurora-bg" aria-hidden="true">
+        <span class="blob blob-red"></span>
+        <span class="blob blob-blue"></span>
+        <span class="blob blob-green"></span>
+        <span class="blob blob-gold"></span>
+      </div>
+
+      <div class="login-card">
+        <div class="login-rainbow-bar" aria-hidden="true"></div>
+        <div class="login-emblem">
+          <img src="./icons/icon.svg" alt="WOC Emblem" width="52" height="52">
+        </div>
+        <h1 class="login-title">War of Colors</h1>
+        <p class="login-subtitle">Enter the colorful battlefield — create your commander profile</p>
+
+        <form id="login-form" class="login-form" novalidate>
+          <label class="field">
+            <span class="field-label">User Name</span>
+            <input
+              id="login-username"
+              type="text"
+              maxlength="24"
+              autocomplete="username"
+              placeholder="e.g. ColorKnight"
+              required
+            >
+          </label>
+
+          <label class="field">
+            <span class="field-label">Date of Birth</span>
+            <input
+              id="login-dob"
+              type="date"
+              autocomplete="bday"
+              required
+            >
+          </label>
+
+          <p id="login-error" class="login-error" role="alert"></p>
+
+          <button id="login-submit" class="login-submit-btn" type="submit">
+            Continue ✨
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Game Home Page (Opened automatically after intro video / login) -->
+    <section id="home-screen" class="home-screen" hidden aria-label="WOC Home Page">
+      <div class="aurora-bg" aria-hidden="true">
+        <span class="blob blob-red"></span>
+        <span class="blob blob-blue"></span>
+        <span class="blob blob-green"></span>
+        <span class="blob blob-gold"></span>
+      </div>
+
+      <header class="home-topbar">
+        <div class="home-brand">
+          <img src="./icons/icon.svg" alt="WOC Emblem" width="28" height="28">
+          <span class="home-brand-title">WOC — War of Colors</span>
+        </div>
+        <div class="home-top-badges">
+          <button id="home-chat-btn" class="home-chat-btn" type="button">💬 Chat</button>
+          <span id="home-level-pill" class="home-level-pill">⭐ Lv. 1</span>
+          <span class="equal-power-pill">⚖️ Equal Power</span>
+        </div>
+      </header>
+
+      <div class="home-layout">
+        <!-- Left: Options (Men / Women / Emojis) + Battle Button Below -->
+        <aside class="home-panel home-left" aria-label="Battle Fighter Selection">
+          <h2 class="home-panel-title">Choose Fighter</h2>
+
+          <div class="fighter-type-list">
+            <button id="pick-men-btn" class="fighter-opt-btn" type="button" data-fighter="men">
+              <img src="./assets/fighters/man-lightning.jpg" alt="" class="opt-thumb">
+              <span>Men</span>
+            </button>
+            <button id="pick-women-btn" class="fighter-opt-btn" type="button" data-fighter="women">
+              <img src="./assets/fighters/woman-lightning.jpg" alt="" class="opt-thumb">
+              <span>Women</span>
+            </button>
+          </div>
+
+          <div class="variant-picker-box">
+            <span id="variant-picker-label" class="emoji-picker-label">Men Looks</span>
+            <div id="variant-grid" class="variant-grid"></div>
+          </div>
+
+          <div class="emoji-picker-box">
+            <span class="emoji-picker-label">Or Pick an Emoji</span>
+            <div id="emoji-grid" class="emoji-grid"></div>
+          </div>
+
+          <button id="start-battle-btn" class="battle-btn" type="button">
+            ⚔️ BATTLE
+          </button>
+        </aside>
+
+        <!-- Middle: Picked Player Showcase -->
+        <section class="home-panel home-center" aria-label="Picked Fighter Showcase">
+          <span class="picked-tag">Selected for Battle</span>
+          <div id="picked-showcase" class="picked-showcase"></div>
+          <strong id="picked-label" class="picked-label">Men</strong>
+          <span class="picked-power-note">All fighters have equal powers</span>
+        </section>
+
+        <!-- Right: Logged-in Player User Names -->
+        <aside class="home-panel home-right" aria-label="Logged-in Players">
+          <h2 class="home-panel-title">Players</h2>
+          <div id="players-list" class="players-list"></div>
+        </aside>
+      </div>
+    </section>
+
+    <main id="game-stage" class="game-stage" aria-label="Natural Grassland Battlefield">
+      <canvas id="grassland-canvas" class="grassland-canvas"></canvas>
+
+      <!-- Top HUD -->
+      <header class="floating-hud">
+        <div class="brand-pill">
+          <img src="./icons/icon.svg" alt="WOC emblem" class="brand-icon" width="20" height="20">
+          <span class="brand-title">WOC</span>
+          <img id="hud-fighter-avatar" class="hud-fighter-avatar" alt="" hidden>
+          <span id="player-name-badge" class="player-name-badge" hidden></span>
+          <span id="hud-level-badge" class="hud-level-badge">Lv.1</span>
+          <span id="match-timer" class="match-timer">00:00</span>
+          <span id="phase-pill" class="phase-pill" data-phase="locked">Half Map</span>
+        </div>
+
+        <div class="hud-actions">
+          <button id="chat-toggle-btn" class="icon-btn" type="button" title="Chat" aria-label="Chat">
+            💬
+          </button>
+          <button id="lobby-btn" class="icon-btn" type="button" title="Home Page" aria-label="Home Page">
+            🏠
+          </button>
+          <button id="reset-btn" class="icon-btn" type="button" title="Restart match" aria-label="Restart match">
+            ↻
+          </button>
+          <span id="pwa-status" class="status-pill" aria-live="polite">Web</span>
+          <button id="install-btn" class="install-btn" type="button" hidden>
+            Install
+          </button>
+        </div>
+      </header>
+
+      <!-- Left Side Icons: Home, Home Food, Fast Food (+ Workers) -->
+      <aside class="side-rail" aria-label="Resources and Home">
+        <div class="side-icon-card side-card-home" title="Home & Workers">
+          <svg class="side-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="#ffc312" d="M12 3 3 10.5h2.5V20h5v-5.5h3V20h5v-9.5H21L12 3z"/>
+          </svg>
+          <div class="side-info">
+            <span class="side-label">Home</span>
+            <strong id="side-home-val">0</strong>
+            <small id="side-worker-val">5/5 W</small>
+          </div>
+        </div>
+
+        <div class="side-icon-card side-card-alpa" title="Home Food">
+          <svg class="side-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9.5" fill="rgba(0, 210, 211, 0.22)" stroke="#00d2d3" stroke-width="1.8"/>
+            <text x="12" y="16" text-anchor="middle" fill="#00d2d3" font-size="11" font-weight="800" font-family="system-ui, sans-serif">HF</text>
+          </svg>
+          <div class="side-info">
+            <span class="side-label">Home Food</span>
+            <strong id="side-alpa-val">400</strong>
+            <small id="side-alpa-rate">0/s</small>
+          </div>
+        </div>
+
+        <div class="side-icon-card side-card-theta" title="Fast Food">
+          <svg class="side-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9.5" fill="rgba(255, 159, 67, 0.22)" stroke="#ff9f43" stroke-width="1.8"/>
+            <text x="12" y="16" text-anchor="middle" fill="#ff9f43" font-size="11" font-weight="800" font-family="system-ui, sans-serif">FF</text>
+          </svg>
+          <div class="side-info">
+            <span class="side-label">Fast Food</span>
+            <strong id="side-theta-val">400</strong>
+            <small id="side-theta-rate">0/s</small>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Side Zoom In / Out Controls -->
+      <aside class="zoom-rail" aria-label="Zoom controls">
+        <button id="zoom-in-btn" class="zoom-btn zoom-in" type="button" title="Zoom In" aria-label="Zoom In">+</button>
+        <button id="zoom-reset-btn" class="zoom-level-btn" type="button" title="Reset Zoom" aria-label="Reset Zoom">1.0x</button>
+        <button id="zoom-out-btn" class="zoom-btn zoom-out" type="button" title="Zoom Out" aria-label="Zoom Out">−</button>
+      </aside>
+
+      <!-- Placement Mode Banner (shown after choosing a building) -->
+      <div id="placement-banner" class="action-banner" hidden>
+        <span id="placement-banner-text">Tap on grassland to place building</span>
+        <button id="placement-cancel-btn" class="banner-cancel-btn" type="button">Cancel</button>
+      </div>
+
+      <!-- Double-Tap Move Options Bar -->
+      <div id="move-options-bar" class="action-banner" hidden>
+        <span id="move-banner-text">Move unit — tap destination on map</span>
+        <button id="move-scout-btn" class="banner-action-btn" type="button">Scout Enemy</button>
+        <button id="move-cancel-btn" class="banner-cancel-btn" type="button">Cancel</button>
+      </div>
+
+      <!-- Bottom Attack Controls (Red Attack, Blue Attack, Green Attack) & Hint -->
+      <div class="bottom-bar">
+        <div class="attack-dock" aria-label="Color Attack Controls">
+          <button id="attack-red-btn" class="attack-btn attack-red" type="button">
+            ⚔️ Red Attack <span id="attack-red-count">(0)</span>
+          </button>
+          <button id="attack-blue-btn" class="attack-btn attack-blue" type="button">
+            ⚔️ Blue Attack <span id="attack-blue-count">(0)</span>
+          </button>
+          <button id="attack-green-btn" class="attack-btn attack-green" type="button">
+            ⚔️ Green Attack <span id="attack-green-count">(0)</span>
+          </button>
+        </div>
+        <div id="bottom-hint" class="bottom-hint">
+          Tap worker to build • Double-tap unit to move
+        </div>
+      </div>
+
+      <!-- Toast -->
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+      <!-- Transparent Build Menu Overlay (Opened on 2s continuous hold) -->
+      <section id="build-overlay" class="glass-overlay" hidden aria-label="Build Options">
+        <div class="glass-panel">
+          <div class="login-rainbow-bar" aria-hidden="true"></div>
+          <div class="panel-header">
+            <div>
+              <h2>Build Structure</h2>
+              <p class="panel-sub">Select builders &amp; choose a building</p>
+            </div>
+            <button id="build-close" class="close-btn" type="button" aria-label="Close">✕</button>
+          </div>
+
+          <div class="worker-assign-bar">
+            <div class="assign-label">
+              <span>Workers</span>
+              <small id="build-idle-info">15 idle</small>
+            </div>
+            <div class="stepper">
+              <button id="build-w-minus" class="step-btn" type="button">−</button>
+              <strong id="build-workers-val">2</strong>
+              <button id="build-w-plus" class="step-btn" type="button">+</button>
+            </div>
+            <div class="presets">
+              <button type="button" class="preset-btn" data-worker-preset="1">1</button>
+              <button type="button" class="preset-btn" data-worker-preset="2">2</button>
+              <button type="button" class="preset-btn" data-worker-preset="5">5</button>
+              <button type="button" class="preset-btn" data-worker-preset="max">Max</button>
+            </div>
+          </div>
+
+          <div id="build-grid" class="build-grid"></div>
+        </div>
+      </section>
+
+      <!-- Transparent Home Worker Picker Overlay (Opened on tap Home) -->
+      <section id="home-overlay" class="glass-overlay" hidden aria-label="Spawn Workers">
+        <div class="glass-panel glass-panel-compact">
+          <div class="login-rainbow-bar" aria-hidden="true"></div>
+          <div class="panel-header">
+            <div>
+              <h2>Home — Train Workers</h2>
+              <p id="home-queue-info" class="panel-sub">3s per worker</p>
+            </div>
+            <button id="home-close" class="close-btn" type="button" aria-label="Close">✕</button>
+          </div>
+
+          <div class="home-picker-body">
+            <div class="stepper stepper-lg">
+              <button id="home-minus" class="step-btn" type="button">−</button>
+              <strong id="home-pick-val">3</strong>
+              <button id="home-plus" class="step-btn" type="button">+</button>
+            </div>
+
+            <div class="presets">
+              <button type="button" class="preset-btn" data-home-preset="1">1</button>
+              <button type="button" class="preset-btn" data-home-preset="3">3</button>
+              <button type="button" class="preset-btn" data-home-preset="5">5</button>
+              <button type="button" class="preset-btn" data-home-preset="10">10</button>
+            </div>
+
+            <p id="home-time-info" class="time-summary">9s total (3s each)</p>
+            <button id="home-confirm" class="confirm-btn" type="button">
+              Spawn Workers ✨
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Match End Victory / Defeat Overlay -->
+      <section id="match-end-overlay" class="glass-overlay" hidden aria-label="Match Result">
+        <div class="glass-panel glass-panel-compact result-panel">
+          <div class="login-rainbow-bar" aria-hidden="true"></div>
+          <div id="result-badge" class="result-badge">🏆</div>
+          <h2 id="result-title" class="result-title">Victory!</h2>
+          <p id="result-reason" class="panel-sub"></p>
+          <div id="result-level-box" class="result-level-box">⭐ Level 1</div>
+          <div class="result-actions">
+            <button id="result-again-btn" class="confirm-btn" type="button">Play Again ⚔️</button>
+            <button id="result-home-btn" class="result-home-btn" type="button">Home Page 🏠</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Live Chat Overlay (Available on Home Page & In-Game) -->
+    <section id="chat-overlay" class="glass-overlay chat-overlay" hidden aria-label="Player Chat">
+      <div class="glass-panel glass-panel-compact chat-panel">
+        <div class="login-rainbow-bar" aria-hidden="true"></div>
+        <div class="panel-header">
+          <div>
+            <h2>Player Chat</h2>
+            <p id="chat-status-sub" class="panel-sub">Online lobby &amp; match chat</p>
+          </div>
+          <button id="chat-close-btn" class="close-btn" type="button" aria-label="Close">✕</button>
+        </div>
+
+        <div id="chat-messages" class="chat-messages">
+          <p class="chat-empty">No messages yet. Say hello!</p>
+        </div>
+
+        <form id="chat-form" class="chat-form">
+          <input
+            id="chat-input"
+            type="text"
+            maxlength="200"
+            placeholder="Type a message..."
+            autocomplete="off"
+            required
+          >
+          <button type="submit" class="chat-send-btn">Send</button>
+        </form>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
